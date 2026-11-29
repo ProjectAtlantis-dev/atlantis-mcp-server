@@ -1,0 +1,8 @@
+[
+  {
+    "tool_name": "remember_visitor",
+    "tool_app": "Chat",
+    "tool_description": "Remember the name a visitor directly told you.",
+    "input_schema": "{\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\", \"description\": \"The name the visitor gave you\"}}, \"required\": [\"name\"]}"
+  }
+]

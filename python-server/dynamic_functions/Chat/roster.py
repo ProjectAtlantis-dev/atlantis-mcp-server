@@ -625,15 +625,19 @@ def roster_visible_event_ids(
         msg_type = msg.get("type")
         if msg_type == "description":
             content = str(msg.get("content") or "")
-            if content not in lines:
-                raise ValueError(f"Unrecognized description in transcript (event {msg.get('id')}): {content!r}")
-            mover, kind, location = lines[content]
-            if kind == _MOVE_ENTERED:
-                where[mover] = location
-            if where.get(slot_key) == location:
+            if content in lines:
+                mover, kind, location = lines[content]
+                if kind == _MOVE_ENTERED:
+                    where[mover] = location
+                if where.get(slot_key) == location:
+                    visible.add(str(msg["id"]))
+                if kind == _MOVE_LEFT:
+                    where[mover] = None
+            elif "zone_describe" in str(msg.get("who") or ""):
+                # Scene/location note emitted by Chat.zone.zone_describe (e.g. on @enter)
                 visible.add(str(msg["id"]))
-            if kind == _MOVE_LEFT:
-                where[mover] = None
+            else:
+                raise ValueError(f"Unrecognized description in transcript (event {msg.get('id')}): {content!r}")
         elif msg_type in ("chat", "command", "error"):
             sid = str(msg.get("sid") or "")
             if sid not in speakers:

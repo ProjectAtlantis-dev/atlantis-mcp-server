@@ -538,7 +538,7 @@ async def _behavior(username: str, walk: Walk) -> str:
         return previous["behavior"]
 
     utilities = await _utilities(walk, transcript, message, previous["behavior"] if previous else None)
-    behavior = max(utilities, key=utilities.get)
+    behavior = max(utilities, key=utilities.__getitem__)
     logger.info(f"Demo behavior for {username} at event {event}: {behavior} {utilities}")
     chosen[username] = {"event": event, "behavior": behavior, "utilities": utilities}
     _write_json(path, chosen)

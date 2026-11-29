@@ -122,6 +122,7 @@ _ROBOT_TOOLS_FOLDER = "Tools"
 _ROBOT_STATUS_TOOL = "get_status"
 _ROBOT_AFTER_TURN_TOOL = "record_turn"
 _ROBOT_TOOL_FOLDERS_TOOL = "tool_folders"
+_ROBOT_ALLOWED_TOOLS_TOOL = "allowed_tools"
 # In each zone game's folder: who its bot has met, {username: {lastSeen}}
 _VISITORS_FILENAME = "visitors.json"
 
@@ -134,6 +135,18 @@ def _game_robot(game_name: str) -> Optional[str]:
     if not isinstance(robot, str) or robot[:1] not in ('%', '$', '~'):
         raise ValueError(f"Game {game_name!r} ROBOT must be an anchored folder term, got {robot!r}")
     return robot
+
+
+def _game_knows_caller_name(game_name: str) -> bool:
+    """Whether a zone's bots automatically know the caller's Atlantis username.
+
+    Defaults to True for admin/onboarding zones (Demo, Setup); in-world RP zones
+    (Cafe) set KNOWS_CALLER_NAME = False so bots use remember_visitor instead
+    and never receive raw account handles.
+    """
+    if _game_robot(game_name) is None:
+        return False
+    return bool(getattr(_game_init_script(game_name), "KNOWS_CALLER_NAME", True))
 
 
 async def _ls(folder_term: str) -> List[Dict[str, Any]]:
@@ -161,23 +174,37 @@ def _robot_app(robot: str) -> str:
     return app
 
 
-async def _robot_tools(robot: Optional[str]) -> Tuple[List[OpenAITool], Dict[str, ToolLookupInfo]]:
+async def _robot_tools(
+    robot: Optional[str],
+) -> Tuple[List[OpenAITool], Dict[str, ToolLookupInfo], Optional[set[str]], Optional[str]]:
     """The zone's bot tools, listed fresh: its Robot's Tools/ when it has one,
     else the app folder's own tools; then each folder its tool_folders names.
-    A game without a Robot has none."""
+    If the Robot defines `allowed_tools`, filters zone tools to that allowlist
+    for the active behavior. Returns (tools, lookup, allowed_names_or_None, app_folder_term)."""
     if robot is None:
-        return [], {}
+        return [], {}, None, None
     robot_rows = await _ls(robot)
+    app_term = _robot_app(robot)
     # /ls names a subfolder in its dir field ("Tools/"), with no name
     if any(row.get("dir") == f"{_ROBOT_TOOLS_FOLDER}/" for row in robot_rows):
         folders = [f"{robot}/{_ROBOT_TOOLS_FOLDER}"]
     else:
-        folders = [_robot_app(robot)]
+        folders = [app_term]
     if _defines(robot_rows, _ROBOT_TOOL_FOLDERS_TOOL):
         named = await silent_command(f"{robot}/{_ROBOT_TOOL_FOLDERS_TOOL}")
         if not isinstance(named, list) or not all(isinstance(folder, str) for folder in named):
             raise TypeError(f"{robot}/{_ROBOT_TOOL_FOLDERS_TOOL} must return a list of folder terms, got {named!r}")
         folders += named
+
+    allowed_names: Optional[set[str]] = None
+    if _defines(robot_rows, _ROBOT_ALLOWED_TOOLS_TOOL):
+        raw_allowed = await silent_command(f"{robot}/{_ROBOT_ALLOWED_TOOLS_TOOL}")
+        if raw_allowed is not None:
+            if not isinstance(raw_allowed, list) or not all(isinstance(n, str) for n in raw_allowed):
+                raise TypeError(
+                    f"{robot}/{_ROBOT_ALLOWED_TOOLS_TOOL} must return a list of tool names or None, got {raw_allowed!r}"
+                )
+            allowed_names = set(raw_allowed)
 
     openai_tools: List[OpenAITool] = []
     tool_lookup: Dict[str, ToolLookupInfo] = {}
@@ -185,11 +212,14 @@ async def _robot_tools(robot: Optional[str]) -> Tuple[List[OpenAITool], Dict[str
         tools, lookup = convert_folder_rows(await _ls(folder_term), folder_term)
         for tool in tools:
             name = tool["function"]["name"]
+            fn_name = lookup[name]["functionName"]
+            if allowed_names is not None and fn_name not in allowed_names:
+                continue
             if name in tool_lookup:
                 raise ValueError(f"Tool {name!r} in {folder_term} clashes with {tool_lookup[name]['searchTerm']}")
             openai_tools.append(tool)
             tool_lookup[name] = lookup[name]
-    return openai_tools, tool_lookup
+    return openai_tools, tool_lookup, allowed_names, app_term
 
 
 def _caller_username() -> str:
@@ -236,7 +266,12 @@ async def _user_terminal() -> Tuple[str, str, str]:
         "put / in front of a command.")
 
 
-async def _robot_status(game_name: str, game_key: str, robot: Optional[str]) -> Optional[Dict[str, str]]:
+async def _robot_status(
+    game_name: str,
+    game_key: str,
+    robot: Optional[str],
+    bot_sid: str,
+) -> Optional[Dict[str, str]]:
     """What the zone's bot must know at the start of every round, fetched
     fresh instead of trusting the bot to ask: who the user is and whether it
     has met them, how they type and where they are, then the Robot's own
@@ -245,17 +280,33 @@ async def _robot_status(game_name: str, game_key: str, robot: Optional[str]) -> 
     if robot is None:
         return None
     username = _caller_username()
-    if username in _read_visitors(game_name, game_key):
-        seen = f"You have already met {username} in this game; carry on from where you are."
-    else:
-        seen = f"You have not met {username}; introduce yourself."
     prefix, folder, typing = await _user_terminal()
 
     status_tool = f"{robot}/{_ROBOT_STATUS_TOOL}"
     status = await silent_command(status_tool, {"command_prefix": prefix, "current_folder": folder})
     if not isinstance(status, str):
         raise TypeError(f"{status_tool} must return a string, got {type(status).__name__}")
-    lines = [f"The user is {username}. {seen}", f"{typing} Their current folder is {folder}.", status]
+
+    if _game_knows_caller_name(game_name):
+        if username in _read_visitors(game_name, game_key):
+            seen = f"You have already met {username} in this game; carry on from where you are."
+        else:
+            seen = f"You have not met {username}; introduce yourself."
+        lines = [f"The user is {username}. {seen}", f"{typing} Their current folder is {folder}.", status]
+    else:
+        from .chat_callback import _known_human_names
+        known_name = _known_human_names(game_name, game_key, bot_sid).get(username)
+        if known_name:
+            who_line = (
+                f"You already know and have saved this visitor's name as {known_name} — "
+                f"do not search for or call remember_visitor."
+            )
+        else:
+            who_line = (
+                "You do not know this visitor's name yet. Never guess a name or use a system handle; "
+                "if they introduce themselves, call remember_visitor(name)."
+            )
+        lines = [who_line, status]
     return {'role': 'system', 'content': "Current status, fetched for this turn:\n" + "\n".join(lines)}
 
 
@@ -443,7 +494,7 @@ async def _build_round_tools(
     note saying what the search of the recent conversation found, so the bot
     knows when nothing fits instead of guessing."""
     openai_tools, tool_lookup = convert_search_tools(tools)
-    zone_tools, zone_lookup = await _robot_tools(robot)
+    zone_tools, zone_lookup, allowed_zone_tools, zone_app_term = await _robot_tools(robot)
     for tool in zone_tools:
         name = tool["function"]["name"]
         if name in tool_lookup:
@@ -460,11 +511,31 @@ async def _build_round_tools(
         _open_discovery(openai_tools, tool_lookup)
 
     # Pre-load the tools the recent conversation asks for, so the bot can call
-    # them this round instead of searching first
+    # them this round instead of searching first. Skip pre-loading disallowed
+    # direct zone-app tools when the Robot enforces a per-behavior allowlist
+    # (nested subfolders like Cafe/Procedures remain discoverable via search).
+    zone_app_suffix = f"/{zone_app_term.lstrip('$%~').strip('/')}" if zone_app_term else None
+
+    def _drop_disallowed_zone_tools() -> None:
+        if allowed_zone_tools is None or zone_app_suffix is None:
+            return
+        blocked = [
+            name for name, info in tool_lookup.items()
+            if posixpath.dirname(info["searchTerm"].lstrip("%$~")).lower().endswith(zone_app_suffix.lower())
+            and info["functionName"] not in allowed_zone_tools
+        ]
+        if blocked:
+            blocked_set = set(blocked)
+            openai_tools[:] = [t for t in openai_tools if t["function"]["name"] not in blocked_set]
+            for name in blocked:
+                tool_lookup.pop(name, None)
+
     recent = _recent_spoken_text(transcript, _PRELOAD_SEARCH_LINES)
     found_note = None
     if recent:
         found, _added = await _discover(recent, openai_tools, tool_lookup, bind)
+        _drop_disallowed_zone_tools()
+        found = [name for name in found if name in tool_lookup]
         logger.info(f"Round search for {recent[:200]!r}: {found}")
         found_note = {'role': 'system', 'content': (
             f"Tools that fit what was just said, in your tools this round: {', '.join(found)}."
@@ -474,6 +545,7 @@ async def _build_round_tools(
         )}
     for query in searched_queries:
         found, _added = await _discover(query, openai_tools, tool_lookup, bind)
+        _drop_disallowed_zone_tools()
         logger.info(f"Round search for {query[:200]!r}: {found}")
     return openai_tools, tool_lookup, tool_bindings, bind, found_note
 
@@ -645,17 +717,28 @@ async def run_turn(
             # would never be read back by the model.
             final_round = turn_count == max_turns
 
-            # Tools and status are rebuilt every round: the last round's tool
-            # calls may have changed what exists and where the game stands
+            # Run _robot_status FIRST so a utility-AI Robot selects this round's
+            # behavior before _build_round_tools asks for allowed_tools().
+            status_message = await _robot_status(game_name, game_key, robot, bot_sid)
+
+            # Tools are rebuilt every round: the last round's tool calls may
+            # have changed what exists and where the game stands. Gate
+            # remember_visitor out once every human in the room is known so
+            # the bot cannot re-call it on a later round or turn.
+            round_tools = list(tools or [])
+            if any(t.get("tool_name") == "remember_visitor" for t in round_tools):
+                from .chat_callback import has_unknown_visitor
+                if not has_unknown_visitor(game_name, game_key, bot_sid):
+                    round_tools = [t for t in round_tools if t.get("tool_name") != "remember_visitor"]
+
             openai_tools, tool_lookup, tool_bindings, bind, found_note = await _build_round_tools(
                 robot=robot,
-                tools=tools or [],
+                tools=round_tools,
                 tool_argument_overrides=tool_argument_overrides or {},
                 transcript=transcript,
                 searched_queries=searched_queries,
                 discovery_open=discovery_open,
             )
-            status_message = await _robot_status(game_name, game_key, robot)
             status_messages = [m for m in (status_message, found_note) if m]
 
             api_messages: List[Dict[str, Any]] = [

@@ -20,7 +20,7 @@ from .game import (
 )
 from .roster import _load_game_roster, roster_alone_text, roster_join_bot, roster_return, roster_visible_event_ids
 from .scene import scene_slot_default_location
-from .turn import _game_robot, bot_turn
+from .turn import _game_knows_caller_name, _game_robot, bot_turn
 
 logger = logging.getLogger("dynamic_function")
 
@@ -318,10 +318,10 @@ def _load_identity_knowledge(game_name: str, game_key: str) -> Dict[str, Dict[st
 
 def _known_human_names(game_name: str, game_key: str, bot_sid: str) -> Dict[str, str]:
     known = dict(_load_identity_knowledge(game_name, game_key).get(bot_sid, {}))
-    # In a zone people play themselves under their own username, so the
-    # process knows who is here: every bot sees them by name, with nothing to
-    # learn and nothing lost when another bot covers the shift
-    if _game_robot(game_name) is not None:
+    # In admin/onboarding zones (Demo, Setup) people play themselves under their
+    # own username; in-world RP zones (KNOWS_CALLER_NAME = False, e.g. Cafe)
+    # require bots to learn visitor names via remember_visitor.
+    if _game_robot(game_name) is not None and _game_knows_caller_name(game_name):
         for row in _load_game_roster(game_name, game_key):
             if not _is_ai(row) and row.get("sid") and row.get("displayName"):
                 known[str(row["sid"])] = str(row["displayName"])
@@ -400,14 +400,20 @@ def _transcript_for_bot(
         copy.deepcopy(message) for message in transcript
         if message["_event_id"] in visible_event_ids
     ]
-    unknown_names = [
-        str(row.get("displayName") or "").strip()
-        for row in roster
-        if not _is_ai(row)
-        and row.get("sid")
-        and row.get("displayName")
-        and known_names.get(str(row.get("sid"))) != str(row.get("displayName"))
-    ]
+    unknown_names_set: Set[str] = set()
+    for row in roster:
+        if _is_ai(row) or not row.get("sid"):
+            continue
+        sid_val = str(row.get("sid") or "").strip()
+        disp_val = str(row.get("displayName") or "").strip()
+        learned = known_names.get(sid_val)
+        if disp_val and learned != disp_val:
+            unknown_names_set.add(disp_val)
+        # Never leak internal account handle in system/terminal lines unless the guest
+        # actually introduced themselves by that handle.
+        if sid_val and learned != sid_val:
+            unknown_names_set.add(sid_val)
+    unknown_names = sorted(unknown_names_set)
     human_sids = {
         str(row.get("sid") or "").strip()
         for row in roster
@@ -425,10 +431,19 @@ def _transcript_for_bot(
             known_name = known_names.get(speaker_sid)
             if known_name:
                 message["name"] = known_name
-            # A human must be able to introduce themselves. Keep their spoken
-            # content verbatim even while their speaker metadata stays hidden;
-            # otherwise "Chad" is scrubbed to "a visitor" before the listening
-            # bot can learn it with remember_visitor.
+            # Spoken chat stays verbatim so a human can introduce themselves
+            # before remember_visitor runs, but terminal command/error system
+            # wrappers must still have internal account handles scrubbed.
+            content = message.get("content")
+            first_text = (
+                content[0].get("text", "")
+                if isinstance(content, list) and content and isinstance(content[0], dict)
+                else (content if isinstance(content, str) else "")
+            )
+            if first_text.startswith(("[the user typed in their terminal:", "[error in the user's terminal")):
+                scrubbed = _scrub_value(message, unknown_names)
+                message.clear()
+                message.update(scrubbed)
             continue
         if speaker_sid in bot_names:
             message["name"] = bot_names[speaker_sid]
@@ -463,6 +478,25 @@ def _roster_names_for_bot(
         known_name = known_names.get(human_sid) if human_sid else None
         names[roster_bot_sid] = known_name or _UNKNOWN_VISITOR_NAME
     return names
+
+
+def has_unknown_visitor(game_name: str, game_key: str, bot_sid: str) -> bool:
+    """Whether at least one human in the bot's current room is still unknown to it."""
+    roster = _load_game_roster(game_name, game_key)
+    bot_record = next(
+        (row for row in roster if _is_ai(row) and str(row.get("bot_sid") or "") == bot_sid),
+        None,
+    )
+    if not bot_record or not bot_record.get("location"):
+        return False
+    known_names = _known_human_names(game_name, game_key, bot_sid)
+    return any(
+        not _is_ai(row)
+        and row.get("sid")
+        and row.get("location") == bot_record.get("location")
+        and str(row.get("sid")) not in known_names
+        for row in roster
+    )
 
 
 @public

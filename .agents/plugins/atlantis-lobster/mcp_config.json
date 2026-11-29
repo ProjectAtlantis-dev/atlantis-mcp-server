@@ -1,0 +1,13 @@
+    {
+      "mcpServers": {
+        "atlantis_lobster": {
+          "command": "npx",
+          "args": [
+            "atlantis-mcp",
+            "--port",
+            "8025"
+          ]
+        }
+      }
+    }
+

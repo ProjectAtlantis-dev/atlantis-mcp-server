@@ -9,12 +9,17 @@ import json
 import logging
 import posixpath
 from pathlib import Path
+from typing import Optional
 
 import atlantis
 
 from .roster import roster_leave
 
 logger = logging.getLogger("dynamic_function")
+
+# Function name embedded in the description banner (`who`); Chat/roster.py
+# recognizes descriptions emitted here as scene notes rather than movement lines.
+ZONE_DESCRIBE_FN = "zone_describe"
 
 
 def _caller_terminal() -> str:
@@ -49,6 +54,14 @@ async def zone_enter(background: Path) -> str:
     await atlantis.client_command("/cursor join", {"game_name": app_name})
     await atlantis.client_command(f"/chat bind {json.dumps(app_folder)} {json.dumps(_caller_terminal())}")
     return f"{app_name} entered"
+
+
+async def zone_describe(text: str, *, location: Optional[str] = None) -> None:
+    """Emit a scene/location description into the bound chat shell (e.g. on @enter)."""
+    message = str(text or "").strip()
+    if not message:
+        raise ValueError("zone_describe requires a non-empty description")
+    await atlantis.client_description(message, location=location, shell="chat")
 
 
 async def zone_exit() -> str:

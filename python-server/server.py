@@ -3670,12 +3670,12 @@ class ServiceClient:
         # Store creation time for stable client ID
         self._creation_time = int(time.time())
         # Store the lobster request_id received from cloud for unsolicited requests
-        self.lobster_request_id = None
+        self.lobster_request_id: Optional[str] = None
         # Store the lobster shell path received from cloud welcome
-        self.lobster_shell_path = None
+        self.lobster_shell_path: Optional[str] = None
         # Store the lobster routing key received from lobsterShell event
-        self.lobster_routing_key = None
-        self.lobster_game_uuid = None
+        self.lobster_routing_key: Optional[str] = None
+        self.lobster_game_uuid: Optional[str] = None
         # Throttle repeated identical connect_error logs while the cloud is down.
         self._connect_error_signature = None
         self._connect_error_last_logged_at = None

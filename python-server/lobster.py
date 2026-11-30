@@ -57,6 +57,19 @@ def get_default_lobster_tools() -> List[Tool]:
                 "required": ["message"],
             },
         ),
+        Tool(
+            name="new_game",
+            description="Create a new Atlantis game (inheriting the current game's remote or binding to this server's remote), run full game/session/terminal startup (@homepage, callbacks, default folder), and switch Lobster onto the new game.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "sid": {
+                        "type": "string",
+                        "description": "Optional character username (sid) to open the new game as. Defaults to the current or default character.",
+                    }
+                },
+            },
+        ),
     ]
 
 
@@ -253,6 +266,14 @@ async def handle_local_lobster_tool_call(
             raise ValueError("Missing required argument 'message' for lobster tool 'chat'")
         command = message
         message_type = "chat"
+    elif tool_name == "new_game":
+        command = "new_game"
+        message_type = "new_game"
+        sid = tool_args.get("sid")
+        if sid is not None:
+            if not isinstance(sid, str) or not sid.strip():
+                raise ValueError("Optional argument 'sid' for lobster tool 'new_game' must be a non-empty string")
+            command_data = {"sid": sid.strip()}
     else:
         raise ValueError(f"Unknown lobster tool '{tool_name}'")
 
@@ -272,6 +293,15 @@ async def handle_local_lobster_tool_call(
     logger.info(
         f"Response structure: {format_json_log(response) if isinstance(response, (dict, list)) else repr(response)}"
     )
+
+    if tool_name == "new_game":
+        if not isinstance(response, dict) or not response.get("shellPath"):
+            raise ValueError(f"Unexpected new_game response from cloud: {response!r}")
+        terminal_shell_path = response["shellPath"]
+        if server.cloud_client is not None:
+            server.cloud_client.lobster_shell_path = terminal_shell_path
+            server.cloud_client.lobster_routing_key = response.get("gameId")
+            server.cloud_client.lobster_game_uuid = response.get("game_uuid")
 
     raw_transcript, transcript = await fetch_lobster_transcript(
         server=server,

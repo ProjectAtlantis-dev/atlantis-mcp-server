@@ -5,9 +5,9 @@ import os
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from .bot import BotConfigT, bot_avatar_data, bot_image_file, cache_bot, load_bot, require_persona_prompt, validate_bot_config
+from .bot import BotConfigT, avatar_thumbnail_data, bot_avatar_data, bot_image_file, cache_bot, load_bot, require_persona_prompt, validate_bot_config
 from .bot_tool import _initialize_bot_tool_files
-from .common import _read_json, _write_json, silently
+from .common import _read_json, _write_json, silent_command, silently
 from .game import (
     _current_game_key, _game_has_roster, _game_read, _game_roster_scene, game_dir, require_membership,
 )
@@ -521,6 +521,18 @@ async def bind_caller_to_slot(
 
     _set_roster_slot_human(target, display_name)
     _write_game_roster(game_name, game_key, rows)
+    # Set the human player's chat-bubble avatar (from the slot's character portrait)
+    # and display name so their bubbles show their character instead of raw sid.
+    caller_sid = str(atlantis.get_caller() or "").strip()
+    slot_bot_sid = str(target.get("bot_sid") or "").strip()
+    if caller_sid and slot_bot_sid:
+        bot = await silent_command("$Bot/bot_get", {"bot_sid": slot_bot_sid})
+        bot_image = bot.get("image") if isinstance(bot, dict) else None
+        if bot_image:
+            await silent_command(
+                f"/avatar set {caller_sid}",
+                {"image": avatar_thumbnail_data(bot_image), "who": display_name},
+            )
     await silently(
         atlantis.client_log(f"Saved roster binding for {game_key!r} slot {slot_key!r}"),
         atlantis.client_data(f"{game_key} roster slot", _display_roster_rows([target])[0]),

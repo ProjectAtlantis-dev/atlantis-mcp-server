@@ -218,6 +218,20 @@ def bot_image_file(game_name: str, game_key: str, bot_sid: str) -> str:
 AVATAR_MAX_SIDE = 256
 
 
+def avatar_thumbnail_data(image_data_uri: str) -> str:
+    """Downscale an image data URI to a chat-bubble avatar PNG data URI."""
+    raw = str(image_data_uri or "").strip()
+    if "," not in raw or not raw.startswith("data:image/"):
+        raise ValueError("avatar_thumbnail_data requires a data:image/ URI")
+    decoded = base64.b64decode(raw.split(",", 1)[1])
+    with Image.open(io.BytesIO(decoded)) as image:
+        thumb = image.convert("RGB")
+        thumb.thumbnail((AVATAR_MAX_SIDE, AVATAR_MAX_SIDE), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        thumb.save(buf, "PNG", optimize=True)
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
 def bot_avatar_data(game_name: str, game_key: str, bot_sid: str) -> str:
     """Return a joined bot's chat-bubble avatar as a PNG data URI.
 

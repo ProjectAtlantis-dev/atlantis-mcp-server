@@ -574,26 +574,45 @@ async def _discover(
 
     # Rows the bot may not call (disconnected, Robot folders) count as nothing
     discovered_tools, discovered_lookup = convert_discovery_rows(results)
+    # Zone tools are loaded under bare names ('take_order') while /search prefixes
+    # them ('Atlantis__Cafe__take_order'); skip duplicates pointing at the same tool.
+    existing_by_suffix = {
+        info["searchTerm"].lstrip("%$~").lower(): existing_name
+        for existing_name, info in tool_lookup.items()
+    }
     added: List[str] = []
+    returned_names: List[str] = []
     for tool in discovered_tools:
         name = tool["function"]["name"]
+        lookup = discovered_lookup[name]
         if name in tool_lookup:
             logger.info(f"{command}: skip {name!r}: already loaded this reply")
+            returned_names.append(name)
             continue
-        bind(tool, discovered_lookup[name])
+        disc_path = lookup["searchTerm"].lstrip("%$~").lower()
+        alias = next(
+            (existing_name for suffix, existing_name in existing_by_suffix.items()
+             if disc_path.endswith("/" + suffix) or disc_path == suffix),
+            None,
+        )
+        if alias is not None:
+            logger.info(f"{command}: skip {name!r}: already loaded as {alias!r}")
+            returned_names.append(alias)
+            continue
+        bind(tool, lookup)
         openai_tools.append(tool)
+        tool_lookup[name] = lookup
+        existing_by_suffix[disc_path] = name
+        returned_names.append(name)
         added.append(
             f"{name}: {tool['function'].get('description', '')}".rstrip()
         )
-    for name, lookup in discovered_lookup.items():
-        if name not in tool_lookup:
-            tool_lookup[name] = lookup
     # Search never hands out Robot rows, but a match on a zone tool the bot
     # already holds is still a match
     matched = {_signature_name(row["tool"]) for row in results if row.get("tool")}
     held = [name for name, lookup in tool_lookup.items()
-            if lookup["functionName"] in matched and name not in discovered_lookup]
-    return [tool["function"]["name"] for tool in discovered_tools] + held, added
+            if lookup["functionName"] in matched and name not in returned_names]
+    return returned_names + held, added
 
 
 async def _execute_discovery_tool(

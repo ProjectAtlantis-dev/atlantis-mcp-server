@@ -20,7 +20,7 @@ from .game import (
 )
 from .roster import _load_game_roster, roster_alone_text, roster_join_bot, roster_return, roster_visible_event_ids
 from .scene import scene_slot_default_location
-from .turn import _game_knows_caller_name, _game_robot, bot_turn
+from .turn import _game_knows_caller_name, _game_robot, _game_sees_terminal_commands, bot_turn
 
 logger = logging.getLogger("dynamic_function")
 
@@ -68,10 +68,15 @@ async def chat_callback(game_name: str):
     try:
         game_key = game_require_current(game_name)
         logger.info("chat_callback game resolved: %s/%s", game_name, game_key)
-        raw_transcript, transcript = await fetch_transcript(game_name, game_key)
+        sees_commands = _game_sees_terminal_commands(game_name)
+        raw_transcript, transcript = await fetch_transcript(
+            game_name, game_key, sees_terminal_commands=sees_commands
+        )
         running = _game_is_running(game_name, game_key)
         if not running:
-            speaker = analyze_participants(raw_transcript).get("last_speaker")
+            speaker = analyze_participants(
+                raw_transcript, sees_terminal_commands=sees_commands
+            ).get("last_speaker")
             owner = _game_read(game_name, game_key).get("owner")
             if not owner or speaker != owner:
                 raise PermissionError(
@@ -81,14 +86,26 @@ async def chat_callback(game_name: str):
         if not running:
             # Resume without game_start's /clear, preserving the owner's message.
             await _game_set_state(game_name, game_key, GAME_STATE_RUNNING)
-        await _handle_chat(game_name, game_key, raw_transcript, transcript)
+        await _handle_chat(
+            game_name, game_key, raw_transcript, transcript,
+            sees_terminal_commands=sees_commands,
+        )
     finally:
         atlantis.session_shared.remove(_BUSY_KEY)
 
 
-async def _handle_chat(game_name: str, game_key: str, raw_transcript: list, transcript: list):
+async def _handle_chat(
+    game_name: str,
+    game_key: str,
+    raw_transcript: list,
+    transcript: list,
+    *,
+    sees_terminal_commands: bool = True,
+):
     logger.info("chat_callback handle_chat: game=%s", game_key)
-    participants = analyze_participants(raw_transcript)
+    participants = analyze_participants(
+        raw_transcript, sees_terminal_commands=sees_terminal_commands
+    )
     speaker_sid = participants.get("last_speaker")
     logger.info(
         "chat_callback transcript: game=%s/%s raw=%s filtered=%s last_speaker=%r participants=%s",
@@ -100,9 +117,14 @@ async def _handle_chat(game_name: str, game_key: str, raw_transcript: list, tran
         sorted((participants.get("participants") or {}).keys()),
     )
     if not speaker_sid:
+        if not sees_terminal_commands:
+            logger.info("chat_callback: no spoken chat speaker yet (ignoring non-chat terminal events)")
+            return
         raise RuntimeError("No chat speaker found in transcript")
 
-    signature = _last_chat_signature(raw_transcript)
+    signature = _last_chat_signature(
+        raw_transcript, sees_terminal_commands=sees_terminal_commands
+    )
     if signature:
         last_key = f"{_LAST_CHAT_KEY_PREFIX}{game_key}"
         if atlantis.session_shared.get(last_key) == signature:
@@ -230,12 +252,15 @@ def _last_bot_speaker(raw_transcript: List[Dict[str, Any]], bot_sids: List[str])
     return None
 
 
-def _last_chat_signature(raw_transcript: List[Dict[str, Any]]) -> str:
-    """The latest input that calls this callback: a chat line, or an error the
-    user raised by typing a command (Node calls the callback for those too, and
-    names their typedCommandId; an error outside any command does not call it)."""
+def _last_chat_signature(
+    raw_transcript: List[Dict[str, Any]],
+    *,
+    sees_terminal_commands: bool = True,
+) -> str:
+    """The latest input that calls this callback: a chat line, or (when the
+    game sees terminal commands) an error the user raised by typing a command."""
     for msg in reversed(raw_transcript):
-        if msg.get("type") == "error" and "typedCommandId" in msg:
+        if sees_terminal_commands and msg.get("type") == "error" and "typedCommandId" in msg:
             timestamp = str(msg.get("created_at") or msg.get("created_at_str") or "")
             return "|".join(["error", str(msg["id"]), timestamp])
         if msg.get("type") != "chat":

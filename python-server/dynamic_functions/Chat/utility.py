@@ -826,7 +826,8 @@ class BehaviorStore:
         jev_cache: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         all_data = self._read_all()
-        prev = all_data.get(key) if isinstance(all_data.get(key), dict) else {}
+        raw_prev = all_data.get(key)
+        prev: Dict[str, Any] = raw_prev if isinstance(raw_prev, dict) else {}
         prev_leaf = prev.get("active_leaf")
         previous_leaf = prev.get("previous_leaf")
         if decision.leaf_name is not None and prev_leaf and prev_leaf != decision.leaf_name:
@@ -850,13 +851,18 @@ class BehaviorStore:
         return entry
 
 
-def latest_user_event(transcript: Sequence[Dict[str, Any]], username: str) -> Optional[Dict[str, Any]]:
-    """Latest chat line, typed command, or command error from `username`."""
+def latest_user_event(
+    transcript: Sequence[Dict[str, Any]],
+    username: str,
+    *,
+    include_commands: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """Latest chat line (and optionally typed command / command error) from `username`."""
     for event in reversed(transcript):
         if event.get("sid") != username:
             continue
         kind = event.get("type")
-        if kind == "command" or (kind == "error" and "typedCommandId" in event):
+        if include_commands and (kind == "command" or (kind == "error" and "typedCommandId" in event)):
             return event
         if kind == "chat" and str(event.get("content") or "").strip():
             return event

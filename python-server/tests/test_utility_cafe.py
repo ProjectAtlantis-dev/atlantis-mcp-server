@@ -594,10 +594,11 @@ class AudreyCafeWorkflowTests(unittest.IsolatedAsyncioTestCase):
              patch.object(cafe_init, "start_owned_stopped_game", side_effect=fake_start):
             await cafe_init.game_init("Cafe", "game-uuid-1")
 
-        self.assertEqual([c[0] for c in calls], ["modal_string", "client_command", "bind", "client_command", "start"])
-        self.assertEqual(calls[0][2]["initial_value"], "Chad")
-        self.assertEqual(calls[1][1], "@roster_create cafe")
-        self.assertEqual(calls[2], ("bind", "Cafe", "game-uuid-1", "Owner", "Sam Jensen"))
+        self.assertEqual([c[0] for c in calls], ["client_command", "modal_string", "client_command", "bind", "start"])
+        self.assertEqual(calls[0][1], "/path push $Home")
+        self.assertEqual(calls[1][2]["initial_value"], "Chad")
+        self.assertEqual(calls[2][1], "@roster_create cafe")
+        self.assertEqual(calls[3], ("bind", "Cafe", "game-uuid-1", "Owner", "Sam Jensen"))
 
         # Existing roster: idempotent, does NOT re-prompt modal_string
         calls.clear()
@@ -628,25 +629,46 @@ class AudreyCafeWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(highlights), 2)
         self.assertIn("Reykjavik", highlights[0])
 
+        # Memory paths are strictly per-game under Atlantis/Cafe/Data/games/<game_uuid>/visitor_memory.json
+        self.assertEqual(
+            visitor_memory.memory_path_for_game("game-a"),
+            visitor_memory.CAFE_MEMORY_ROOT / "games" / "game-a" / "visitor_memory.json",
+        )
+        with self.assertRaises(ValueError):
+            visitor_memory.memory_path_for_game("../escape")
+
         visitor_memory.record_visit(
             "brickhouse",
-            game_uuid="game-old-1",
+            game_uuid="game-a",
             remembered_name="Sam",
+            language="en",
             orders=["Filter Coffee", "Spandauer (Custard & Jam Danish)"],
             highlights=highlights,
             now=t0,
             path=self.memory_path,
         )
 
-        # 2 days later in a new game -> remembered name + rough prior details recalled
+        # While the first visit is still open (has not exited), it is NOT recalled as a prior visit
         t_recent = t0 + timedelta(days=2)
         self.assertEqual(
-            visitor_memory.recent_remembered_name("brickhouse", now=t_recent, path=self.memory_path),
-            "Sam",
+            visitor_memory.format_memory_lines(
+                "brickhouse",
+                game_uuid="game-a",
+                now=t_recent,
+                path=self.memory_path,
+            ),
+            [],
+        )
+
+        # Closing the visit (on_exit) makes it recallable on re-entry within the SAME game_uuid
+        self.assertTrue(visitor_memory.end_visit("brickhouse", game_uuid="game-a", now=t0, path=self.memory_path))
+        self.assertEqual(
+            visitor_memory.recent_preferred_language("brickhouse", game_uuid="game-a", now=t_recent, path=self.memory_path),
+            "en",
         )
         lines = visitor_memory.format_memory_lines(
             "brickhouse",
-            current_game_uuid="game-new-2",
+            game_uuid="game-a",
             now=t_recent,
             path=self.memory_path,
         )
@@ -654,42 +676,48 @@ class AudreyCafeWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("2 days ago", joined)
         self.assertIn("Filter Coffee", joined)
         self.assertIn("Reykjavik", joined)
+        self.assertIn("spoke English", joined)
 
-        # Same game_uuid is excluded (already in live transcript)
+        # STRICT GAME ISOLATION: a different game_uuid NEVER sees game-a's memory (even if pointing at the same file)
+        self.assertIsNone(
+            visitor_memory.recent_preferred_language("brickhouse", game_uuid="game-brand-new", now=t_recent, path=self.memory_path)
+        )
         self.assertEqual(
             visitor_memory.format_memory_lines(
                 "brickhouse",
-                current_game_uuid="game-old-1",
+                game_uuid="game-brand-new",
                 now=t_recent,
                 path=self.memory_path,
             ),
             [],
         )
 
-        # 20 days later (beyond 14-day recency window) -> forgotten!
+        # 20 days later (beyond 14-day recency window) -> forgotten even within the same game
         t_stale = t0 + timedelta(days=20)
         self.assertIsNone(
-            visitor_memory.recent_remembered_name("brickhouse", now=t_stale, path=self.memory_path)
+            visitor_memory.recent_preferred_language("brickhouse", game_uuid="game-a", now=t_stale, path=self.memory_path)
         )
         self.assertEqual(
             visitor_memory.format_memory_lines(
                 "brickhouse",
-                current_game_uuid="game-new-3",
+                game_uuid="game-a",
                 now=t_stale,
                 path=self.memory_path,
             ),
             [],
         )
 
-        # Wired into evaluate_cafe status for a returning guest
+        # Wired into evaluate_cafe status for a guest re-entering the SAME game after an earlier English visit
         visitor_memory.record_visit(
             "brickhouse",
-            game_uuid="game-prev-live",
+            game_uuid="game-live-1",
             remembered_name="Sam",
+            language="en",
             orders=["Espresso"],
             highlights=["Mentioned photographing icebergs down by the harbour."],
             path=self.memory_path,
         )
+        visitor_memory.end_visit("brickhouse", game_uuid="game-live-1", path=self.memory_path)
         cafe_state.set_customer_present(True, path=self.state_path)
 
         async def jev_chat(_state, questions):
@@ -701,12 +729,52 @@ class AudreyCafeWorkflowTests(unittest.IsolatedAsyncioTestCase):
             memory_path=self.memory_path,
             transcript=[{"id": 70, "type": "chat", "sid": "brickhouse", "content": "Hej again!"}],
             username="brickhouse",
-            game_uuid="game-current-live",
+            game_uuid="game-live-1",
             jev_runner=jev_chat,
         )
         status_text = "\n".join(d.status(ctx))
         self.assertIn("icebergs", status_text)
         self.assertIn("Espresso", status_text)
+        self.assertIn("spoke English", status_text)
+        self.assertIn("Greet them directly in English", status_text)
+        self.assertNotIn("Greet new arrivals in Danish", status_text)
+
+        # New game for the SAME username gets ZERO cross-game memory and Danish-first greeting guidance
+        d_new_game, ctx_new_game, _ = await cafe_robot.evaluate_cafe(
+            state_path=self.state_path,
+            store_path=self.store_path,
+            memory_path=self.memory_path,
+            transcript=[],
+            username="brickhouse",
+            game_uuid="game-live-2",
+            jev_runner=jev_chat,
+        )
+        new_game_status = "\n".join(d_new_game.status(ctx_new_game))
+        self.assertNotIn("icebergs", new_game_status)
+        self.assertNotIn("returning visitor", new_game_status)
+        self.assertIn("Greet new arrivals in Danish", new_game_status)
+
+        # Language detection stays English across neutral emotes like '(looking at phone)'
+        self.assertTrue(
+            cafe_robot._customer_uses_english(
+                [
+                    {"id": 1, "type": "chat", "sid": "brickhouse", "content": "Oh hey! I don't understand Danish very well"},
+                    {"id": 2, "type": "chat", "sid": "brickhouse", "content": "(looking at phone)"},
+                ],
+                "brickhouse",
+            )
+        )
+        # Neutral message with remembered English still stays English
+        self.assertTrue(
+            cafe_robot._customer_uses_english(
+                [{"id": 1, "type": "chat", "sid": "brickhouse", "content": "(looking at phone)"}],
+                "brickhouse",
+                remembered_language="en",
+            )
+        )
+        # Reject invalid language codes loudly
+        with self.assertRaisesRegex(ValueError, "Unsupported language"):
+            visitor_memory.record_visit("brickhouse", game_uuid="g-bad", language="klingon", path=self.memory_path)
 
     async def test_ask_to_leave_workflow_and_hard_guards(self):
         cafe_state.set_customer_present(True, path=self.state_path)
@@ -804,11 +872,10 @@ class AudreyCafeWorkflowTests(unittest.IsolatedAsyncioTestCase):
         async def fake_client_log(_msg):
             return None
 
-        with patch.object(cafe_robot, "STATE_PATH", self.state_path), \
-             patch.object(cafe_robot, "BEHAVIOR_STORE_PATH", self.store_path), \
-             patch.object(cafe_robot, "load_state", lambda path=self.state_path: cafe_state.load_state(self.state_path)), \
-             patch.object(cafe_robot, "set_customer_idle", lambda idle, stage=None: cafe_state.set_customer_idle(idle, stage=stage, path=self.state_path)), \
+        with patch.object(cafe_robot, "_game_state_path", lambda _g=None: self.state_path), \
+             patch.object(cafe_robot, "_game_behavior_store_path", lambda _g=None: self.store_path), \
              patch.object(cafe_robot.atlantis, "get_session_key", return_value="brickhouse:game-6"), \
+             patch.object(cafe_robot.atlantis, "get_game_uuid", return_value="game-6"), \
              patch.object(cafe_robot.atlantis, "get_caller", return_value="brickhouse"), \
              patch.object(cafe_robot.atlantis, "get_context", return_value=None), \
              patch.object(cafe_robot.atlantis, "session_shared", FakeSessionShared()), \
@@ -1047,6 +1114,24 @@ class AudreyCafeWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(r_ok["passed"])
         self.assertEqual(r_ok["violations"], [])
 
+        # 1b. Returning English speaker greeted directly in English -> PASS
+        r_en_return = audit.record_audit(
+            audit.scan_interaction(
+                username="brickhouse",
+                game_uuid="g-2",
+                behavior_path="customer_mode/chat",
+                user_message="(waves)",
+                audrey_reply="Welcome back. What'll it be?",
+                state=st,
+                is_first_turn=True,
+                user_spoke_english=False,
+                known_english_speaker=True,
+            ),
+            path=audit_path,
+        )
+        self.assertTrue(r_en_return["passed"])
+        self.assertEqual(r_en_return["violations"], [])
+
         # 2. Multiple violations in one bad turn: English greeting, roleplayed order, wrong currency/VAT, missed name, handle leak, skipped pull
         r_bad = audit.record_audit(
             audit.scan_interaction(
@@ -1109,6 +1194,222 @@ class AudreyCafeWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Management Process Audit", md)
         self.assertIn("ORDER_ROLEPLAYED_WITHOUT_TOOL", md)
         self.assertIn("HOTEL_BILLING_SOP_VIOLATION", md)
+
+    def test_cafe_data_path_and_terminal_command_isolation(self):
+        with patch.object(builtins, "public", lambda f: f, create=True), \
+             patch.object(builtins, "visible", lambda f: f, create=True), \
+             patch.object(builtins, "text", lambda *_a, **_kw: (lambda f: f), create=True):
+            chat_mod = importlib.import_module("dynamic_functions.Chat.chat")
+            utility_mod = importlib.import_module("dynamic_functions.Chat.utility")
+            cafe_init = importlib.import_module("dynamic_functions.Chat.Cafe.init")
+            demo_init = importlib.import_module("dynamic_functions.Chat.Demo.init")
+
+        # CAFE_DATA_PATH in Robot/main.py must resolve to dynamic_functions/Chat/Cafe/Data
+        expected_data_path = Path(__file__).resolve().parents[1] / "dynamic_functions" / "Chat" / "Cafe" / "Data"
+        self.assertEqual(cafe_robot.CAFE_DATA_PATH, expected_data_path)
+
+        # Cafe hides terminal commands/errors from Audrey; Demo keeps them visible for Taffy
+        self.assertFalse(getattr(cafe_init, "SEES_TERMINAL_COMMANDS", True))
+        self.assertTrue(getattr(demo_init, "SEES_TERMINAL_COMMANDS", True))
+
+        raw = [
+            {"id": 1, "type": "command", "sid": "brickhouse", "content": "/pwd"},
+            {"id": 2, "type": "error", "sid": "brickhouse", "typedCommandId": 1, "content": "boom"},
+            {"id": 3, "type": "chat", "sid": "brickhouse", "who": "Chad", "content": "Hej!"},
+            {"id": 4, "type": "command", "sid": "brickhouse", "content": "@Robot/set_equipment"},
+            {"id": 5, "type": "error", "sid": "brickhouse", "typedCommandId": 4, "content": "oops"},
+        ]
+
+        # Demo (sees_terminal_commands=True): keeps commands & errors
+        demo_filtered = chat_mod.filter_transcript(raw, sees_terminal_commands=True)
+        self.assertTrue(any("[the user typed in their terminal: /pwd]" in m["content"][0]["text"] for m in demo_filtered))
+        self.assertTrue(any("error in the user's terminal" in m["content"][0]["text"] for m in demo_filtered))
+
+        # Cafe (sees_terminal_commands=False): strips commands & errors completely
+        cafe_filtered = chat_mod.filter_transcript(raw, sees_terminal_commands=False)
+        self.assertEqual(len(cafe_filtered), 1)
+        self.assertEqual(cafe_filtered[0]["content"][0]["text"], "Hej!")
+
+        # Command error alone must not make the user last_speaker when commands are hidden
+        error_only = raw[:2]
+        self.assertEqual(chat_mod.analyze_participants(error_only, sees_terminal_commands=True)["last_speaker"], "brickhouse")
+        self.assertIsNone(chat_mod.analyze_participants(error_only, sees_terminal_commands=False)["last_speaker"])
+
+        # Utility latest_user_event(..., include_commands=False) skips terminal commands/errors
+        self.assertEqual(utility_mod.latest_user_event(raw, "brickhouse", include_commands=True)["id"], 5)
+        self.assertEqual(utility_mod.latest_user_event(raw, "brickhouse", include_commands=False)["id"], 3)
+
+    async def test_cafe_state_and_behavior_isolated_per_game(self):
+        tmp_data = Path(self.tmp.name) / "CafeData"
+        state_a = cafe_state.state_path_for_game("game-alpha", data_root=tmp_data)
+        state_b = cafe_state.state_path_for_game("game-beta", data_root=tmp_data)
+        store_a = cafe_state.behavior_store_path_for_game("game-alpha", data_root=tmp_data)
+        store_b = cafe_state.behavior_store_path_for_game("game-beta", data_root=tmp_data)
+
+        self.assertEqual(state_a, tmp_data / "games" / "game-alpha" / "cafe_state.json")
+        self.assertEqual(store_a, tmp_data / "games" / "game-alpha" / "behavior_state.json")
+        with self.assertRaises(ValueError):
+            cafe_state.state_path_for_game("../escape")
+
+        # Heavily mutate game-alpha
+        cafe_state.set_customer_present(True, path=state_a)
+        cafe_state.set_equipment_status("espresso_machine", "broken", path=state_a)
+        cafe_state.set_stock_status("oat_milk", 0, path=state_a)
+        cafe_state.add_chore("mop floor", path=state_a)
+        cafe_state.eject_customer("rude", path=state_a)
+        await cafe_robot.evaluate_cafe(
+            state_path=state_a,
+            store_path=store_a,
+            memory_path=tmp_data / "games" / "game-alpha" / "visitor_memory.json",
+            game_uuid="game-alpha",
+            run_jev=False,
+            persist=True,
+        )
+
+        # New game-beta starts completely clean: no leftover customer, issues, chores, ejection, or behavior state
+        st_b = cafe_state.load_state(state_b)
+        self.assertFalse(st_b["customer_present"])
+        self.assertIsNone(st_b["asked_to_leave"])
+        self.assertEqual(st_b["equipment"]["espresso_machine"], "ok")
+        self.assertEqual(st_b["inventory"]["oat_milk"], cafe_state.DEFAULT_INVENTORY["oat_milk"])
+        self.assertEqual(st_b["chores"], [])
+
+        d_b, _, _ = await cafe_robot.evaluate_cafe(
+            state_path=state_b,
+            store_path=store_b,
+            memory_path=tmp_data / "games" / "game-beta" / "visitor_memory.json",
+            game_uuid="game-beta",
+            run_jev=False,
+            persist=True,
+        )
+        self.assertEqual(d_b.path, ("non_customer_mode", "paint"))
+
+        # default_state() loads directly from the base JSON template and fails loud if missing
+        import json
+        self.assertTrue(cafe_state.DEFAULT_STATE_TEMPLATE_PATH.is_file())
+        custom_template = Path(self.tmp.name) / "custom_cafe_state.json"
+        custom_data = cafe_state.default_state()
+        custom_data["painting"]["canvas"] = "midnight sun over Disko Bay"
+        custom_template.write_text(json.dumps(custom_data), encoding="utf-8")
+        loaded_from_custom = cafe_state.default_state(template_path=custom_template)
+        self.assertEqual(loaded_from_custom["painting"]["canvas"], "midnight sun over Disko Bay")
+        with self.assertRaises(FileNotFoundError):
+            cafe_state.default_state(template_path=Path(self.tmp.name) / "missing.json")
+
+    async def test_post_transaction_wrap_up_and_silent_close(self):
+        from dynamic_functions.Atlantis.Cafe import visitor_memory
+
+        cafe_state.set_customer_present(True, path=self.state_path)
+        cafe_state.add_to_order("espresso", path=self.state_path)
+        # Cannot close visit while an order is still active
+        with self.assertRaisesRegex(ValueError, "still active"):
+            cafe_state.mark_visit_closed(path=self.state_path)
+
+        cafe_state.pull_ingredient("supply", "coffee_beans", 1, path=self.state_path)
+        cafe_state.brew_active_order(path=self.state_path)
+        cafe_state.ring_up_active_order("card", cardholder_first_name="Chad", path=self.state_path)
+
+        st = cafe_state.load_state(self.state_path)
+        self.assertIsNone(st["order"])
+        self.assertTrue(st["just_served"])
+        self.assertEqual(st["last_completed_order_id"], 1)
+
+        # Immediately after order closes, chat status tells Audrey to ask if they need anything else
+        async def jev_chat(_state, questions):
+            return {qid: {"noul": 0.90 if "chat" in qid else 0.05} for qid in questions}
+
+        d_after, ctx_after, _ = await cafe_robot.evaluate_cafe(
+            state_path=self.state_path,
+            store_path=self.store_path,
+            memory_path=self.memory_path,
+            transcript=[{"id": 10, "type": "chat", "sid": "brickhouse", "content": "Card please"}],
+            username="brickhouse",
+            game_uuid="game-wrap-1",
+            jev_runner=jev_chat,
+        )
+        self.assertIn("just finished order #1", "\n".join(d_after.status(ctx_after)))
+
+        # Guest confirms they're done -> wrap_up wins and unlocks close_visit
+        async def jev_done(_state, questions):
+            return {qid: {"noul": 0.95 if "wrap_up" in qid else 0.05} for qid in questions}
+
+        d_wrap, ctx_wrap, saved_wrap = await cafe_robot.evaluate_cafe(
+            state_path=self.state_path,
+            store_path=self.store_path,
+            memory_path=self.memory_path,
+            transcript=[
+                {"id": 10, "type": "chat", "sid": "brickhouse", "content": "Card please"},
+                {"id": 11, "type": "chat", "sid": "audrey", "content": "All set. Anything else?"},
+                {"id": 12, "type": "chat", "sid": "brickhouse", "content": "No thanks, I'm all set!"},
+            ],
+            username="brickhouse",
+            game_uuid="game-wrap-1",
+            jev_runner=jev_done,
+        )
+        self.assertEqual(d_wrap.path, ("customer_mode", "wrap_up"))
+        self.assertEqual(saved_wrap["allowed_tools"], ["close_visit"])
+        self.assertIn("close_visit", "\n".join(d_wrap.status(ctx_wrap)))
+
+        # If instead the guest stays silent after being served, idle_watch skips the menu nudge
+        # and quietly closes out the visit & returns to chores
+        cafe_state.set_idle_timeouts(0.03, 0.03, path=self.state_path)
+        visitor_memory.record_visit(
+            "brickhouse",
+            game_uuid="game-wrap-1",
+            language="en",
+            orders=["Espresso"],
+            path=self.memory_path,
+        )
+        said = []
+        described = []
+        fake_shared = {}
+
+        class FakeSessionShared:
+            def get(self, k, default=None):
+                return fake_shared.get(k, default)
+            def set(self, k, v):
+                fake_shared[k] = v
+                return v
+            def remove(self, k):
+                return fake_shared.pop(k, None) is not None
+
+        async def fake_say(text):
+            said.append(text)
+
+        async def fake_describe(text, location=None):
+            described.append((text, location))
+
+        async def fake_silently(*calls):
+            for c in calls:
+                await c
+
+        with patch.object(cafe_robot, "_game_state_path", lambda _g=None: self.state_path), \
+             patch.object(cafe_robot, "_game_behavior_store_path", lambda _g=None: self.store_path), \
+             patch.object(cafe_robot, "end_visit", lambda u, game_uuid: visitor_memory.end_visit(u, game_uuid=game_uuid, path=self.memory_path)), \
+             patch.object(cafe_robot.atlantis, "get_session_key", return_value="brickhouse:game-wrap-1"), \
+             patch.object(cafe_robot.atlantis, "get_game_uuid", return_value="game-wrap-1"), \
+             patch.object(cafe_robot.atlantis, "get_caller", return_value="brickhouse"), \
+             patch.object(cafe_robot.atlantis, "get_context", return_value=None), \
+             patch.object(cafe_robot.atlantis, "session_shared", FakeSessionShared()), \
+             patch.object(cafe_robot, "silently", side_effect=fake_silently), \
+             patch.object(cafe_robot, "_say_as_audrey", side_effect=fake_say), \
+             patch.object(cafe_robot, "_has_met_barista", return_value=True), \
+             patch("dynamic_functions.Chat.zone.zone_describe", side_effect=fake_describe):
+            result = await cafe_robot.idle_watch()
+
+        self.assertEqual(result, "closed visit and returned to chores")
+        self.assertEqual(said, [])  # No awkward "Still deciding / menu?" nudge!
+        self.assertEqual(len(described), 1)
+        self.assertIn("chores", described[0][0])
+
+        st_closed = cafe_state.load_state(self.state_path)
+        self.assertFalse(st_closed["just_served"])
+        self.assertTrue(st_closed["customer_idle"])
+        # Visit memory is now cleanly closed (ended_at set) so returning later in THIS game recalls English + Espresso
+        self.assertEqual(
+            visitor_memory.recent_preferred_language("brickhouse", game_uuid="game-wrap-1", path=self.memory_path),
+            "en",
+        )
 
 
 if __name__ == "__main__":

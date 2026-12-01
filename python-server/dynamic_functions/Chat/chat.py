@@ -18,7 +18,11 @@ from .game import require_membership
 logger = logging.getLogger("mcp_client")
 
 
-def analyze_participants(raw_transcript: List[Dict[str, Any]]) -> Dict[str, Any]:
+def analyze_participants(
+    raw_transcript: List[Dict[str, Any]],
+    *,
+    sees_terminal_commands: bool = True,
+) -> Dict[str, Any]:
     """Summarize transcript participants"""
     participants: Dict[str, Any] = {}
     last_speaker: Optional[str] = None
@@ -26,7 +30,7 @@ def analyze_participants(raw_transcript: List[Dict[str, Any]]) -> Dict[str, Any]
     for msg in raw_transcript:
         # An error the user raised by typing a command calls the callback too (Node
         # names its typedCommandId), so that user is the one the bots now answer
-        if msg.get('type') == 'error' and 'typedCommandId' in msg:
+        if sees_terminal_commands and msg.get('type') == 'error' and 'typedCommandId' in msg:
             last_speaker = msg['sid']
             continue
         if msg.get('type') != 'chat':
@@ -58,42 +62,12 @@ def analyze_participants(raw_transcript: List[Dict[str, Any]]) -> Dict[str, Any]
     }
 
 
-async def fetch_transcript(game_name: str, game_key: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Fetch and format the chat transcript"""
-    # Pull by the caller's terminal: Node returns the chat shell it is bound to
-    # (by the folder's @enter, never the whole game) plus that terminal's own
-    # commands and errors, which this user saw and nobody else did
-    caller_shell = atlantis.get_caller_shell_path()
-    if not caller_shell:
-        raise RuntimeError("fetch_transcript: no caller shell; it must run from the user's terminal")
-
-    logger.info("fetch_transcript: /silent on")
-    await atlantis.client_command("/silent on")
-    logger.info(f"fetch_transcript: /transcript get {caller_shell}")
-
-    raw_transcript = await atlantis.client_command(f"/transcript get {json.dumps(caller_shell)}")
-
-    logger.info(f"fetch_transcript: received {len(raw_transcript)} entries")
-    await atlantis.client_command("/silent off")
-    logger.info("fetch_transcript: /silent off")
-
-    if not raw_transcript:
-        logger.error("!!! CRITICAL: rawTranscript is EMPTY - no messages received from client!")
-        raise ValueError("Cannot process empty transcript")
-
-    logger.info(f"rawTranscript has {len(raw_transcript)} entries before system message handling")
-
-    if raw_transcript[0].get('role') == 'system':
-        logger.info("Found system message in transcript - will use our own system prompt instead")
-
-    transcript_dump_file = os.path.join(require_membership(game_name, game_key), 'raw_transcript.json')
-    try:
-        with open(transcript_dump_file, 'w') as f:
-            json.dump(raw_transcript, f, indent=2, default=str)
-        logger.info(f"Raw transcript written to {transcript_dump_file}")
-    except Exception:
-        logger.exception(f"Failed to write raw transcript to {transcript_dump_file}")
-
+def filter_transcript(
+    raw_transcript: List[Dict[str, Any]],
+    *,
+    sees_terminal_commands: bool = True,
+) -> List[Dict[str, Any]]:
+    """Filter raw Atlantis transcript entries into LLM-visible conversation messages."""
     logger.info("=== FILTERING TRANSCRIPT ===")
     transcript: List[Dict[str, Any]] = []
     # What the user typed in the caller's terminal, by event id: Node gives each
@@ -115,6 +89,9 @@ async def fetch_transcript(game_name: str, game_key: str) -> Tuple[List[Dict[str
         logger.info(f"  [{i}] type={msg_type}, sid={msg_sid}, role={msg_role}, content={repr(msg_content)}...")
 
         if msg_type == 'command':
+            if not sees_terminal_commands:
+                logger.info("       -> SKIPPED (SEES_TERMINAL_COMMANDS=False)")
+                continue
             # Typed by the user in the caller's terminal (see Node getTranscriptItems)
             typed_commands[msg['id']] = str(msg.get('content', ''))
             transcript.append({
@@ -167,6 +144,9 @@ async def fetch_transcript(game_name: str, game_key: str) -> Tuple[List[Dict[str
             })
             logger.info(f"       -> INCLUDED as description")
         elif msg_type == 'error':
+            if not sees_terminal_commands:
+                logger.info("       -> SKIPPED error (SEES_TERMINAL_COMMANDS=False)")
+                continue
             # A failure in the caller's terminal (see Node getTranscriptItems):
             # the user saw it, so the bot must too
             msg_content_full = msg.get('content', '')
@@ -189,6 +169,51 @@ async def fetch_transcript(game_name: str, game_key: str) -> Tuple[List[Dict[str
         else:
             logger.info(f"       -> SKIPPED (type != 'command'|'chat'|'description'|'error')")
     logger.info(f"=== END FILTERING: {len(transcript)} messages included ===")
+    return transcript
+
+
+async def fetch_transcript(
+    game_name: str,
+    game_key: str,
+    *,
+    sees_terminal_commands: bool = True,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Fetch and format the chat transcript"""
+    # Pull by the caller's terminal: Node returns the chat shell it is bound to
+    # (by the folder's @enter, never the whole game) plus that terminal's own
+    # commands and errors, which this user saw and nobody else did
+    caller_shell = atlantis.get_caller_shell_path()
+    if not caller_shell:
+        raise RuntimeError("fetch_transcript: no caller shell; it must run from the user's terminal")
+
+    logger.info("fetch_transcript: /silent on")
+    await atlantis.client_command("/silent on")
+    logger.info(f"fetch_transcript: /transcript get {caller_shell}")
+
+    raw_transcript = await atlantis.client_command(f"/transcript get {json.dumps(caller_shell)}")
+
+    logger.info(f"fetch_transcript: received {len(raw_transcript)} entries")
+    await atlantis.client_command("/silent off")
+    logger.info("fetch_transcript: /silent off")
+
+    if not raw_transcript:
+        logger.error("!!! CRITICAL: rawTranscript is EMPTY - no messages received from client!")
+        raise ValueError("Cannot process empty transcript")
+
+    logger.info(f"rawTranscript has {len(raw_transcript)} entries before system message handling")
+
+    if raw_transcript[0].get('role') == 'system':
+        logger.info("Found system message in transcript - will use our own system prompt instead")
+
+    transcript_dump_file = os.path.join(require_membership(game_name, game_key), 'raw_transcript.json')
+    try:
+        with open(transcript_dump_file, 'w') as f:
+            json.dump(raw_transcript, f, indent=2, default=str)
+        logger.info(f"Raw transcript written to {transcript_dump_file}")
+    except Exception:
+        logger.exception(f"Failed to write raw transcript to {transcript_dump_file}")
+
+    transcript = filter_transcript(raw_transcript, sees_terminal_commands=sees_terminal_commands)
 
     filtered_dump_file = os.path.join(require_membership(game_name, game_key), 'filtered_transcript.json')
     try:

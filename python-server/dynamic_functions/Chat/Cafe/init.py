@@ -13,12 +13,18 @@ ROBOT = "$Atlantis/Cafe/Robot"
 # Cafe is an in-world RP zone: Audrey does not know a guest's name
 # until they introduce themselves or pay by card and she calls remember_visitor(name).
 KNOWS_CALLER_NAME = False
+# Barista role: Audrey cannot see terminal commands or command errors typed by the user.
+SEES_TERMINAL_COMMANDS = False
 
 
 async def game_init(game_name: str, game_key: str) -> None:
     caller = atlantis.get_caller()
     if not caller:
         raise RuntimeError("No caller identity in this call context")
+
+    # Home holds the basics (readme, term_glass, modals…); push it onto this
+    # chat shell's path up front so Home tools resolve before any modal opens.
+    await atlantis.client_command("/path push $Home")
 
     if not roster_exists(game_name, game_key):
         # Confirm the visitor's character name up front using Home's string modal
@@ -33,7 +39,4 @@ async def game_init(game_name: str, game_key: str) -> None:
         await atlantis.client_command(f"@roster_create {SCENE}")
         await bind_caller_to_slot(game_name, game_key, OWNER_SLOT, display_name=display_name)
 
-    # Home holds the basics (readme, term_glass…); let this chat's search
-    # reach it as well as the Cafe folder (including Cafe/Procedures SOPs)
-    await atlantis.client_command("/path push $Home")
     await start_owned_stopped_game(game_name, game_key)

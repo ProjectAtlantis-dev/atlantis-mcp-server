@@ -149,6 +149,16 @@ def _game_knows_caller_name(game_name: str) -> bool:
     return bool(getattr(_game_init_script(game_name), "KNOWS_CALLER_NAME", True))
 
 
+def _game_sees_terminal_commands(game_name: str) -> bool:
+    """Whether a game's bots see commands and command errors typed in the user's terminal.
+
+    Defaults to True (needed for onboarding/demo guides like Taffy in Demo);
+    in-world RP zones like Cafe set SEES_TERMINAL_COMMANDS = False so bots
+    only see spoken chat and scene descriptions.
+    """
+    return bool(getattr(_game_init_script(game_name), "SEES_TERMINAL_COMMANDS", True))
+
+
 async def _ls(folder_term: str) -> List[Dict[str, Any]]:
     rows = await silent_command("/ls", {"searchTerm": f"{folder_term}/*"})
     if not isinstance(rows, list):
@@ -485,7 +495,14 @@ async def _build_round_tools(
     transcript: List[Dict[str, Any]],
     searched_queries: List[str],
     discovery_open: bool,
-) -> Tuple[List[OpenAITool], Dict[str, ToolLookupInfo], Dict[str, Dict[str, Any]], ToolBinder, Optional[Dict[str, str]]]:
+) -> Tuple[
+    List[OpenAITool],
+    Dict[str, ToolLookupInfo],
+    Dict[str, Dict[str, Any]],
+    ToolBinder,
+    Optional[Dict[str, str]],
+    Callable[[ToolLookupInfo], bool],
+]:
     """One round's tool list, rebuilt from scratch so a tool run last round
     cannot leave it stale: the bot's inventory, bound to the current cursor,
     plus what the recent conversation asks for and every search the bot has
@@ -511,31 +528,24 @@ async def _build_round_tools(
         _open_discovery(openai_tools, tool_lookup)
 
     # Pre-load the tools the recent conversation asks for, so the bot can call
-    # them this round instead of searching first. Skip pre-loading disallowed
-    # direct zone-app tools when the Robot enforces a per-behavior allowlist
+    # them this round instead of searching first. Skip disallowed direct
+    # zone-app tools when the Robot enforces a per-behavior allowlist
     # (nested subfolders like Cafe/Procedures remain discoverable via search).
     zone_app_suffix = f"/{zone_app_term.lstrip('$%~').strip('/')}" if zone_app_term else None
 
-    def _drop_disallowed_zone_tools() -> None:
+    def is_tool_allowed(info: ToolLookupInfo) -> bool:
         if allowed_zone_tools is None or zone_app_suffix is None:
-            return
-        blocked = [
-            name for name, info in tool_lookup.items()
-            if posixpath.dirname(info["searchTerm"].lstrip("%$~")).lower().endswith(zone_app_suffix.lower())
-            and info["functionName"] not in allowed_zone_tools
-        ]
-        if blocked:
-            blocked_set = set(blocked)
-            openai_tools[:] = [t for t in openai_tools if t["function"]["name"] not in blocked_set]
-            for name in blocked:
-                tool_lookup.pop(name, None)
+            return True
+        if posixpath.dirname(info["searchTerm"].lstrip("%$~")).lower().endswith(zone_app_suffix.lower()):
+            return info["functionName"] in allowed_zone_tools
+        return True
 
     recent = _recent_spoken_text(transcript, _PRELOAD_SEARCH_LINES)
     found_note = None
     if recent:
-        found, _added = await _discover(recent, openai_tools, tool_lookup, bind)
-        _drop_disallowed_zone_tools()
-        found = [name for name in found if name in tool_lookup]
+        found, _added = await _discover(
+            recent, openai_tools, tool_lookup, bind, is_tool_allowed=is_tool_allowed
+        )
         logger.info(f"Round search for {recent[:200]!r}: {found}")
         found_note = {'role': 'system', 'content': (
             f"Tools that fit what was just said, in your tools this round: {', '.join(found)}."
@@ -544,10 +554,11 @@ async def _build_round_tools(
             "for a tool, say plainly that there is none; never offer one you have not seen."
         )}
     for query in searched_queries:
-        found, _added = await _discover(query, openai_tools, tool_lookup, bind)
-        _drop_disallowed_zone_tools()
+        found, _added = await _discover(
+            query, openai_tools, tool_lookup, bind, is_tool_allowed=is_tool_allowed
+        )
         logger.info(f"Round search for {query[:200]!r}: {found}")
-    return openai_tools, tool_lookup, tool_bindings, bind, found_note
+    return openai_tools, tool_lookup, tool_bindings, bind, found_note, is_tool_allowed
 
 
 async def _discover(
@@ -555,6 +566,8 @@ async def _discover(
     openai_tools: List[OpenAITool],
     tool_lookup: Dict[str, ToolLookupInfo],
     bind: ToolBinder,
+    *,
+    is_tool_allowed: Optional[Callable[[ToolLookupInfo], bool]] = None,
 ) -> Tuple[List[str], List[str]]:
     """Run /search and add newly discovered tools to this model turn.
 
@@ -585,6 +598,9 @@ async def _discover(
     for tool in discovered_tools:
         name = tool["function"]["name"]
         lookup = discovered_lookup[name]
+        if is_tool_allowed is not None and not is_tool_allowed(lookup):
+            logger.info(f"{command}: skip {name!r}: disallowed by active Robot behavior")
+            continue
         if name in tool_lookup:
             logger.info(f"{command}: skip {name!r}: already loaded this reply")
             returned_names.append(name)
@@ -621,6 +637,8 @@ async def _execute_discovery_tool(
     openai_tools: List[OpenAITool],
     tool_lookup: Dict[str, ToolLookupInfo],
     bind: ToolBinder,
+    *,
+    is_tool_allowed: Optional[Callable[[ToolLookupInfo], bool]] = None,
 ) -> str:
     """The bot's search tool: run it and say what it added to this turn."""
     if tool_key != "search":
@@ -630,11 +648,13 @@ async def _execute_discovery_tool(
     if not value:
         raise ValueError(f"{tool_key} requires {argument_name!r}")
 
-    found, added = await _discover(value, openai_tools, tool_lookup, bind)
+    found, added = await _discover(
+        value, openai_tools, tool_lookup, bind, is_tool_allowed=is_tool_allowed
+    )
     if not found:
         return (
-            f"Nothing on your search path provides {value!r}; tools outside it "
-            f"may still exist. Do not retry with synonyms."
+            f"Nothing on your search path provides {value!r} for the current workflow; "
+            f"do not retry with synonyms."
         )
     if not added:
         return f"{tool_key} found tools for {value!r}, but they were already loaded."
@@ -750,7 +770,7 @@ async def run_turn(
                 if not has_unknown_visitor(game_name, game_key, bot_sid):
                     round_tools = [t for t in round_tools if t.get("tool_name") != "remember_visitor"]
 
-            openai_tools, tool_lookup, tool_bindings, bind, found_note = await _build_round_tools(
+            openai_tools, tool_lookup, tool_bindings, bind, found_note, is_tool_allowed = await _build_round_tools(
                 robot=robot,
                 tools=round_tools,
                 tool_argument_overrides=tool_argument_overrides or {},
@@ -1002,6 +1022,7 @@ async def run_turn(
                                 openai_tools,
                                 tool_lookup,
                                 bind,
+                                is_tool_allowed=is_tool_allowed,
                             )
                             searched_queries.append(str(arguments["query"]).strip())
                         if discovery_calls >= _MAX_DISCOVERY_CALLS:

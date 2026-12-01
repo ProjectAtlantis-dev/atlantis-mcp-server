@@ -1,0 +1,41 @@
+{
+  "customer_present": false,
+  "customer_idle": false,
+  "just_served": false,
+  "last_completed_order_id": null,
+  "idle_stage": 0,
+  "idle_nudge_seconds": 45.0,
+  "idle_return_seconds": 45.0,
+  "customer_name": null,
+  "asked_to_leave": null,
+  "day_override": null,
+  "next_order_id": 1,
+  "order": null,
+  "register": {
+    "till": 0.0,
+    "sales_count": 0,
+    "receipts": []
+  },
+  "chores": [],
+  "equipment": {
+    "espresso_machine": "ok",
+    "oven": "ok",
+    "fridge": "ok"
+  },
+  "inventory": {
+    "coffee_beans": 20,
+    "whole_milk": 12,
+    "oat_milk": 10,
+    "tea": 15,
+    "snegl": 6,
+    "spandauer": 6,
+    "tebirkes": 6,
+    "onsdagssnegl": 4
+  },
+  "issue_tickets": [],
+  "painting": {
+    "canvas": "winter fjord at dusk",
+    "sessions": 0,
+    "last_note": null
+  }
+}

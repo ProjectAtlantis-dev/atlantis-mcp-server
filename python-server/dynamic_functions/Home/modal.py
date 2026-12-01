@@ -356,7 +356,7 @@ async def modal_string(
     sending = true;
     try {{
       if (!window._accessToken) throw new Error("missing access token");
-      await sendChatter(window._accessToken, "@modal_string_cancel", {{
+      await sendChatter(window._accessToken, "$Home/modal_string_cancel", {{
         modal_string_id: {modal_string_id_js}
       }}, {exec_shell_js});
       settled = true;
@@ -397,7 +397,7 @@ async def modal_string(
       button.disabled = true;
       button.textContent = {submitting_label_js};
       try {{
-        await sendChatter(window._accessToken, "@modal_string_click", {{
+        await sendChatter(window._accessToken, "$Home/modal_string_click", {{
           modal_string_id: {modal_string_id_js},
           display_name: value
         }}, {exec_shell_js});
@@ -596,23 +596,23 @@ async def modal_confirm(
       ok.focus({{ preventScroll: true }});
       ok.addEventListener("click", function() {{
         buttons.forEach(function(button) {{ button.disabled = true; }});
-        settle("@modal_confirm_ok");
+        settle("$Home/modal_confirm_ok");
       }});
     }}
     if (cancel) {{
       cancel.addEventListener("click", function() {{
         buttons.forEach(function(button) {{ button.disabled = true; }});
-        settle("@modal_confirm_cancel");
+        settle("$Home/modal_confirm_cancel");
       }});
     }}
     root.addEventListener("keydown", function(event) {{
       if (event.key === "Escape") {{
         event.preventDefault();
-        settle("@modal_confirm_dismiss");
+        settle("$Home/modal_confirm_dismiss");
       }}
     }});
     observer = new MutationObserver(function() {{
-      if (!document.body.contains(root)) {{ settle("@modal_confirm_dismiss"); }}
+      if (!document.body.contains(root)) {{ settle("$Home/modal_confirm_dismiss"); }}
     }});
     observer.observe(document.body, {{ childList: true, subtree: true }});
   }}
@@ -901,17 +901,17 @@ async def modal_radio(
     }});
     if (ok) ok.addEventListener("click", function() {{
       if (ok.disabled) return;
-      settle("@modal_radio_select", selectedValue(root));
+      settle("$Home/modal_radio_select", selectedValue(root));
     }});
-    if (cancel) cancel.addEventListener("click", function() {{ settle("@modal_radio_cancel", ""); }});
+    if (cancel) cancel.addEventListener("click", function() {{ settle("$Home/modal_radio_cancel", ""); }});
     root.addEventListener("keydown", function(event) {{
       if (event.key === "Escape") {{
         event.preventDefault();
-        settle("@modal_radio_dismiss", "");
+        settle("$Home/modal_radio_dismiss", "");
       }}
     }});
     observer = new MutationObserver(function() {{
-      if (!document.body.contains(root)) {{ settle("@modal_radio_dismiss", ""); }}
+      if (!document.body.contains(root)) {{ settle("$Home/modal_radio_dismiss", ""); }}
     }});
     observer.observe(document.body, {{ childList: true, subtree: true }});
   }}
@@ -1305,7 +1305,7 @@ async def modal_menu(
     sending = true;
     try {{
       if (!window._accessToken) throw new Error("missing access token");
-      await sendChatter(window._accessToken, "@modal_menu_cancel", {{
+      await sendChatter(window._accessToken, "$Home/modal_menu_cancel", {{
         modal_menu_id: {modal_menu_id_js}
       }}, {exec_shell_js});
       settled = true;
@@ -1335,7 +1335,7 @@ async def modal_menu(
         buttons.forEach(function(btn) {{ btn.disabled = true; }});
         settled = true;
         cleanup();
-        await sendChatter(window._accessToken, "@modal_menu_select", {{
+        await sendChatter(window._accessToken, "$Home/modal_menu_select", {{
           modal_menu_id: {modal_menu_id_js},
           choice_id: choiceId
         }}, {exec_shell_js});

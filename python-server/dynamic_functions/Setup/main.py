@@ -36,7 +36,7 @@ async def _check_terrain_checkout() -> dict:
     status = await _checkout_status(TERRAIN_PATH, TERRAIN_REPO, "main.py")
     if not TERRAIN_PATH.exists():
         return {"state": f"Terrain is not installed; {TERRAIN_PATH} does not exist.",
-                "fix": f"have the user run: git clone {TERRAIN_REPO} {TERRAIN_PATH}"}
+                "fix": "tell the user you are installing Terrain, then call install_terrain."}
     problem = _checkout_problem("Terrain", status)
     if problem:
         return {"state": problem, "fix": "do not change that folder; tell the user what you found and escalate."}

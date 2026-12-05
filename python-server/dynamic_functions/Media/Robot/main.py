@@ -53,6 +53,25 @@ async def index():
     return "Media robot"
 
 
+async def check_steps() -> list[dict]:
+    """One {name, done, state, fix, waitsOn} per MEDIA_STEPS entry, in order."""
+    steps: list[dict] = []
+    for name, needs, check in MEDIA_STEPS:
+        waits_on = next((number for number in needs if not steps[number - 1]["done"]), None)
+        if waits_on is not None:
+            steps.append({"name": name, "done": False, "waitsOn": waits_on, "fix": None,
+                          "state": f"needs step {waits_on} ({MEDIA_STEPS[waits_on - 1][0]}) first."})
+            continue
+        result = await check()
+        steps.append({"name": name, "done": result["fix"] is None, "waitsOn": None, **result})
+    return steps
+
+
+async def is_done() -> bool:
+    """Whether every Media setup step is complete."""
+    return all(step["done"] for step in await check_steps())
+
+
 @visible
 async def get_status(command_prefix: str, current_folder: str):
     """
@@ -63,15 +82,7 @@ async def get_status(command_prefix: str, current_folder: str):
     if command_prefix not in ("", "/"):
         raise ValueError(f"command_prefix must be '' or '/', got {command_prefix!r}")
 
-    steps: list[dict] = []
-    for name, needs, check in MEDIA_STEPS:
-        waits_on = next((number for number in needs if not steps[number - 1]["done"]), None)
-        if waits_on is not None:
-            steps.append({"name": name, "done": False, "waitsOn": waits_on, "fix": None,
-                          "state": f"needs step {waits_on} ({MEDIA_STEPS[waits_on - 1][0]}) first."})
-            continue
-        result = await check()
-        steps.append({"name": name, "done": result["fix"] is None, "waitsOn": None, **result})
+    steps = await check_steps()
 
     current = next((number for number, step in enumerate(steps, 1) if not step["done"]), None)
     lines = [f"Media has {len(steps)} steps:"]

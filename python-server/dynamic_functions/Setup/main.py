@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 from pathlib import Path
 
@@ -21,37 +22,31 @@ async def index():
     return f"Placeholder function 'index' executed successfully."
 
 
-# Setup is the package installer: it only puts packages on this machine. Each
-# package's own Robot sets that package up once it is here (see
-# Setup/Robot/main.py); a Robot cannot install itself, so installing stays here.
+# Setup drives onboarding in strict order:
+#   1. Base MCP server (connect the remote)
+#   2. Media (bundled with this server, via Media/Robot)
+#   3. Optional Terrain (separate repo, cloned only after Media is done if the
+#      user wants it, then configured by Terrain/Robot)
+# A Robot cannot install itself, so cloning Terrain stays here in Setup.
 TERRAIN_REPO = "https://github.com/ProjectAtlantis-dev/mcp-pkg-terrain"
 TERRAIN_PATH = Path(__file__).absolute().parents[1] / "Terrain"
+# Machine-level onboarding choices (e.g. whether the user wants optional Terrain),
+# kept per user in Setup/Robot/progress.json (gitignored via *.json).
+PROGRESS_PATH = Path(__file__).absolute().parent / "Robot" / "progress.json"
 
 
 async def _check_remote() -> dict:
     return {"state": "this remote is running.", "fix": None}
 
 
-async def _check_terrain_checkout() -> dict:
-    status = await _checkout_status(TERRAIN_PATH, TERRAIN_REPO, "main.py")
-    if not TERRAIN_PATH.exists():
-        return {"state": f"Terrain is not installed; {TERRAIN_PATH} does not exist.",
-                "fix": "tell the user you are installing Terrain, then call install_terrain."}
-    problem = _checkout_problem("Terrain", status)
-    if problem:
-        return {"state": problem, "fix": "do not change that folder; tell the user what you found and escalate."}
-    return {"state": f"Terrain ({status['revision'][:7]}) is installed at {TERRAIN_PATH}.", "fix": None}
-
-
 SETUP_STEPS = [
     # (name, steps that must be done first, check)
     ("connect the remote", (), _check_remote),
-    ("install Terrain", (), _check_terrain_checkout),
 ]
 
 
 async def check_steps() -> list[dict]:
-    """One {name, done, state, fix, waitsOn} per SETUP_STEPS entry, in order"""
+    """One {name, done, state, fix, waitsOn} per base SETUP_STEPS entry, in order."""
     steps: list[dict] = []
     for name, needs, check in SETUP_STEPS:
         waits_on = next((number for number in needs if not steps[number - 1]["done"]), None)
@@ -64,9 +59,114 @@ async def check_steps() -> list[dict]:
     return steps
 
 
+async def check_terrain_step(choice: str | None) -> dict:
+    """Status of the optional Terrain install step (only shown after Media is done)."""
+    if choice == "declined":
+        return {
+            "name": "install Terrain (optional)",
+            "done": True,
+            "declined": True,
+            "installed": False,
+            "state": "the user declined optional Terrain setup.",
+            "fix": None,
+        }
+
+    if not TERRAIN_PATH.exists():
+        if choice == "chosen":
+            return {
+                "name": "install Terrain (optional)",
+                "done": False,
+                "declined": False,
+                "installed": False,
+                "state": f"the user wants Terrain; {TERRAIN_PATH} does not exist yet.",
+                "fix": "tell the user you are installing Terrain, then call install_terrain.",
+            }
+        return {
+            "name": "install Terrain (optional)",
+            "done": False,
+            "declined": False,
+            "installed": False,
+            "state": f"Terrain is optional and not installed ({TERRAIN_PATH} does not exist); the user has not been asked yet.",
+            "fix": (
+                "the base server and Media are all set up. Ask the user if they would also like "
+                "to install and set up the optional Terrain package (Greenland 3D terrain server "
+                "and viewer), or skip it and finish setup. End your turn and wait for their answer, "
+                "then call choose_terrain with their choice."
+            ),
+        }
+
+    status = await _checkout_status(TERRAIN_PATH, TERRAIN_REPO, "main.py")
+    problem = _checkout_problem("Terrain", status)
+    if problem:
+        return {
+            "name": "install Terrain (optional)",
+            "done": False,
+            "declined": False,
+            "installed": False,
+            "state": problem,
+            "fix": "do not change that folder; tell the user what you found and escalate.",
+        }
+    return {
+        "name": "install Terrain (optional)",
+        "done": True,
+        "declined": False,
+        "installed": True,
+        "state": f"Terrain ({status['revision'][:7]}) is installed at {TERRAIN_PATH}.",
+        "fix": None,
+    }
+
+
 async def terrain_installed() -> bool:
-    """Whether Terrain is here, so its Robot can set it up"""
-    return (await _check_terrain_checkout())["fix"] is None
+    """Whether Terrain is validly cloned here, so its Robot can set it up."""
+    if not TERRAIN_PATH.exists():
+        return False
+    status = await _checkout_status(TERRAIN_PATH, TERRAIN_REPO, "main.py")
+    return _checkout_problem("Terrain", status) is None
+
+
+def caller() -> str:
+    username = atlantis.get_caller()
+    if not username:
+        raise RuntimeError("Setup has no caller identity")
+    return username
+
+
+def read_json(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} must hold a JSON object")
+    return data
+
+
+def write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def get_terrain_choice(username: str | None) -> str | None:
+    """Return 'chosen', 'declined', or None for this user."""
+    if not username:
+        return None
+    entry = read_json(PROGRESS_PATH).get(username)
+    if not isinstance(entry, dict):
+        return None
+    choice = entry.get("terrain")
+    if choice in ("chosen", "declined"):
+        return choice
+    return None
+
+
+def set_terrain_choice(username: str, choice: str) -> None:
+    if choice not in ("chosen", "declined"):
+        raise ValueError(f"terrain choice must be 'chosen' or 'declined', got {choice!r}")
+    progress = read_json(PROGRESS_PATH)
+    entry = progress.setdefault(username, {})
+    entry["terrain"] = choice
+    write_json(PROGRESS_PATH, progress)
 
 
 def _checkout_problem(name: str, status: dict) -> str | None:

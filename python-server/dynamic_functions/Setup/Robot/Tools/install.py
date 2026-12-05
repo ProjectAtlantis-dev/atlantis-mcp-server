@@ -6,29 +6,70 @@ import shutil
 
 import atlantis
 
+from dynamic_functions.Media.Robot.main import is_done as media_done
 from dynamic_functions.Setup.main import (
     TERRAIN_PATH,
     TERRAIN_REPO,
     _checkout_problem,
     _checkout_status,
+    caller,
+    set_terrain_choice,
+    terrain_installed,
 )
 
 logger = logging.getLogger("dynamic_function")
 
 
 @visible
+async def choose_terrain(install: bool):
+    """
+    Record whether the user wants to install and set up the optional Terrain
+    package after Media setup is complete. Call only after asking the user.
+    """
+    logger.info(f"Executing choose_terrain({install!r})...")
+
+    if not await media_done():
+        raise RuntimeError(
+            "Media setup must be finished before offering or setting up Terrain."
+        )
+
+    username = caller()
+    set_terrain_choice(username, "chosen" if install else "declined")
+    if not install:
+        return f"Recorded that {username} declined optional Terrain. Setup is complete."
+    if await terrain_installed():
+        return (
+            f"Recorded that {username} wants optional Terrain; "
+            f"Terrain is already installed at {TERRAIN_PATH}."
+        )
+    return (
+        f"Recorded that {username} wants optional Terrain. "
+        "Now tell the user you are installing Terrain and call install_terrain."
+    )
+
+
+@visible
 async def install_terrain():
     """
-    Install the Terrain package on this machine by cloning mcp-pkg-terrain
-    into dynamic_functions/Terrain.
+    Install the optional Terrain package on this machine by cloning
+    mcp-pkg-terrain into dynamic_functions/Terrain. Only runs after Media
+    setup is complete.
     """
     logger.info("Executing install_terrain...")
+
+    if not await media_done():
+        raise RuntimeError(
+            "Media setup must be finished before installing Terrain."
+        )
 
     if TERRAIN_PATH.exists():
         status = await _checkout_status(TERRAIN_PATH, TERRAIN_REPO, "main.py")
         problem = _checkout_problem("Terrain", status)
         if problem:
             raise RuntimeError(f"{problem} Not touching {TERRAIN_PATH}.")
+        username = atlantis.get_caller()
+        if username:
+            set_terrain_choice(username, "chosen")
         return f"Terrain ({status['revision'][:7]}) is already installed at {TERRAIN_PATH}."
 
     if shutil.which("git") is None:
@@ -48,6 +89,10 @@ async def install_terrain():
     problem = _checkout_problem("Terrain", status)
     if problem:
         raise RuntimeError(f"Clone completed but verification failed: {problem}")
+
+    username = atlantis.get_caller()
+    if username:
+        set_terrain_choice(username, "chosen")
 
     await _wait_for_terrain_robot()
     return f"Installed Terrain ({status['revision'][:7]}) at {TERRAIN_PATH}."

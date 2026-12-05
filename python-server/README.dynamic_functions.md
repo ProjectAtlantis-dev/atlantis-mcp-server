@@ -68,15 +68,15 @@ Untyped parameters are strings, and parameters with defaults are optional.
   - runs `record_turn`, if the Robot has one, once after a bot's reply goes
     out. Chat records the visit itself.
   - loads the zone's own tools into every bot round. If the Robot has a
-    `Tools/` folder (Demo), the bot gets only those, a curated set on top
-    of what humans run. If it has none (Setup), the bot gets the app
-    folder's own tools, the same ones humans see there. Either way, Chat
-    adds the folders the Robot's `tool_folders` returns, if it has one.
-  - Setup is the package installer: `Setup/Robot` shows each installed
-    package's own `<Package>/Robot/get_status` after its own steps, and its
-    `tool_folders` names each package's `Robot/Tools`. Package Robots
-    (`Media/Robot`, `Terrain/Robot`) have no hooks; a Robot can't install
-    itself, so cloning a package stays in Setup.
+    `Tools/` folder (Demo, Setup), the bot gets only those, a curated set on
+    top of what humans run. If it has none, the bot gets the app folder's own
+    tools, the same ones humans see there. Either way, Chat adds the folders
+    the Robot's `tool_folders` returns, if it has one.
+  - Setup drives onboarding in order: base server first, then Media
+    (`$Media/Robot`), and finally optional Terrain (`$Terrain/Robot`, cloned
+    from its own repo only after Media is done if the user wants it). Package
+    Robots (`Media/Robot`, `Terrain/Robot`) have no hooks; a Robot can't
+    install itself, so cloning Terrain stays in `Setup/Robot/Tools`.
   - The hooks call `Chat.zone`'s `zone_enter(background)` and `zone_exit()`.
 - **Structure:** `@index`, `@text("md")`, `@location(...)`, `@price(...)`,
   `@copy`, `@dynamic`.
